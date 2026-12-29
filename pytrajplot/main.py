@@ -12,7 +12,7 @@ import click
 
 # First-party
 from pytrajplot import __version__
-from pytrajplot.generate_pdf import generate_pdf
+from pytrajplot.generate_pdf import IncompletePlotsError, generate_pdf
 from pytrajplot.parse_data import check_input_dir
 from pytrajplot.utils import count_to_log_level, get_product_type
 from pytrajplot.parsing.plot_info import check_plot_info_file
@@ -284,22 +284,29 @@ def cli(
         with tempfile.TemporaryDirectory() as tmp_input, tempfile.TemporaryDirectory() as tmp_output:
             logger.info("Downloading input from s3://%s/%s", s3_input_bucket, s3_input_prefix)
             download_s3_prefix(s3_client, s3_input_bucket, s3_input_prefix, tmp_input)
-            _run_pytrajplot(
-                tmp_input,
-                tmp_output,
-                info_name,
-                start_prefix,
-                traj_prefix,
-                separator,
-                language,
-                domain,
-                datatype,
-                ssm_parameter_path,
-            )
+            incomplete_plots_error = None
+            try:
+                _run_pytrajplot(
+                    tmp_input,
+                    tmp_output,
+                    info_name,
+                    start_prefix,
+                    traj_prefix,
+                    separator,
+                    language,
+                    domain,
+                    datatype,
+                    ssm_parameter_path,
+                )
+            except IncompletePlotsError as e:
+                # upload the plots that were created before reporting the failure
+                incomplete_plots_error = e
             logger.info(
                 "Uploading output to s3://%s/%s (metadata: %s)", s3_output_bucket, s3_output_prefix, s3_metadata
             )
             upload_dir_to_s3(s3_client, tmp_output, s3_output_bucket, s3_output_prefix, metadata=s3_metadata)
+        if incomplete_plots_error:
+            raise incomplete_plots_error
         logger.info("Output files uploaded successfully!")
     else:
         if input_dir is None or output_dir is None:

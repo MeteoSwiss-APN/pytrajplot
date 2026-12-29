@@ -187,6 +187,15 @@ test_sets = [
         "arguments": ["zero_lon_dateline", "zero_lon_dateline", {"datatype": "png", "domain": "dynamic"}],
         "expected_output": ["forecast-ifsglobal-trajectories~20240907T00~backward~dynamic~Lugano~20240913T00.png"],
     },
+    # trajectory hovering at the North Pole, where longitude jumps arbitrarily
+    {
+        "model": "ifs-testcases",
+        "arguments": ["north_pole", "north_pole", {"datatype": "png", "domain": ["dynamic", "dynamic_zoom"]}],
+        "expected_output": [
+            "forecast-ifsglobal-trajectories~20261228T12~backward~dynamic~Basel-Binningen~20270103T12.png",
+            "forecast-ifsglobal-trajectories~20261228T12~backward~dynamic_zoom~Basel-Binningen~20270103T12.png",
+        ],
+    },
 ]
 
 

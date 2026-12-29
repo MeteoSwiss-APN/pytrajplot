@@ -9,6 +9,9 @@ import numpy as np
 import pandas as pd
 from numpy import mean
 
+# Poleward of this latitude [°], longitudes are too erratic to derive dateline crossings or the map domain from them
+POLE_LATITUDE = 89
+
 
 # FUNCTIONS
 def _get_traj_dict(data, number_of_trajectories=None, traj_length=None) -> dict:
@@ -75,48 +78,58 @@ def _get_traj_dict(data, number_of_trajectories=None, traj_length=None) -> dict:
     )
 
 
+def _unwrap_longitudes(lon, lat) -> tuple[np.ndarray, bool]:
+    """Make the longitudes of one trajectory continuous across the dateline.
+
+    Close to a pole, longitude jumps arbitrarily between time steps although the air parcel hardly moves. These jumps
+    are not dateline crossings, so points poleward of POLE_LATITUDE are left out, as are missing values.
+
+    Args:
+        lon (array-like): longitude values of one trajectory
+        lat (array-like): latitude values of the same trajectory
+
+    Returns:
+        longitudes without polar and missing points, shifted by multiples of 360° after each dateline crossing, and
+        whether the trajectory crosses the dateline
+
+    """
+    lon, lat = np.asarray(lon, dtype=float), np.asarray(lat, dtype=float)
+    valid = ~np.isnan(lon) & ~np.isnan(lat)
+    not_polar = valid & (np.abs(lat) <= POLE_LATITUDE)
+    lon = lon[not_polar] if not_polar.any() else lon[valid]
+
+    unwrapped = np.unwrap(lon, period=360)
+    return unwrapped, not np.allclose(unwrapped, lon)
+
+
 def _check_dateline_crossing(
     lon: pd.Series,
+    lat: pd.Series,
     time_steps_per_trajectory: int,
 ):
     """Check, wheter dateline gets crossed by *any* trajectory departing from this location.
 
     Args:
         lon (pandas series): one list, containing the longitude values for all trajectories
+        lat (pandas series): one list, containing the latitude values for all trajectories
         time_steps_per_trajectory (int): number of time steps in a trajectory
 
     Returns:
-        cross_dateline (bool, (real, real)): true and min/max lon, if dateline gets crossed by any trajectory
-                                             false and [None, None] otherwise
+        cross_dateline (bool, (real, real)): false and min/max lon, if dateline does not get crossed
+                                             true and [None, None], if dateline gets crossed by any trajectory
 
     """
-    max_lon, min_lon = np.max(lon), np.min(lon)
-    cross_dateline = False
+    min_lons, max_lons = [], []
+    for first_row in range(0, len(lon), time_steps_per_trajectory):
+        rows = slice(first_row, first_row + time_steps_per_trajectory)
+        unwrapped, crosses_dateline = _unwrap_longitudes(lon.iloc[rows], lat.iloc[rows])
+        if crosses_dateline:
+            return True, [None, None]
+        if unwrapped.size:
+            min_lons.append(unwrapped.min())
+            max_lons.append(unwrapped.max())
 
-    lon = lon.values  # convert pandas series to array.
-
-    # 1) check if the sign gets flipped
-    sign_flip_indexes = np.where(np.sign(lon[:-1]) != np.sign(lon[1:]))[0] + 1
-
-    # if there are no sign flips, the trajectory is completely in the western hemisphere (because all stations are in the west.)
-    if len(sign_flip_indexes) == 0:
-        return cross_dateline, [min_lon, max_lon]
-
-    else:
-        # 2) check if the any of the sign_flips are relevant (i.e. not crossing the 0° longitude line)
-        for flip_index in sign_flip_indexes:
-            # print(f"lon before/after flip: (index: {flip_index})\t{lon[flip_index-1]} --> {lon[flip_index]}")
-            if (
-                not np.isnan(lon[flip_index])
-                and not np.isnan(lon[flip_index - 1])
-                and flip_index % time_steps_per_trajectory != 0
-            ):
-                if not (
-                    -20 < lon[flip_index] < 20
-                ):  # the dateline must have been crossed because the longitude value after the sign flip is not in the -20° - 20° longitude range.
-                    return True, [None, None]
-
-    return False, [min_lon, max_lon]
+    return False, [min(min_lons), max(max_lons)]
 
 
 def _get_central_longitude(traj_dict, sign_flip_trajectories, eastern_longitudes, verbose=False):
@@ -133,82 +146,26 @@ def _get_central_longitude(traj_dict, sign_flip_trajectories, eastern_longitudes
     # these two lists. In the end the respective min/max values result in the overall longitude expansion.
     min_lons, max_lons = [], []
 
-    # iterate through dateline-crossing trajcetories
     for traj_index in sign_flip_trajectories:
-        if verbose:
-            print(f"Trajectory {traj_index} crosses the dateline or prime meridian.")
-        # 1) extract longitude pandas series from date-line-crossing trajectory from trajectory dict
-        # copy: the dateline shift below is written in place, and pandas >= 3 returns read-only views
-        lon = (traj_dict["traj_" + str(traj_index)]["lon"]).to_numpy(copy=True)
+        trajectory = traj_dict["traj_" + str(traj_index)]
+        lon, _ = _unwrap_longitudes(trajectory["lon"], trajectory["lat"])
+        min_lons.append(np.min(lon))
+        max_lons.append(np.max(lon))
 
-        # 2.1) check at which indexes, the signs of the longitude values flip
-        sign_flip_indexes = np.where(np.sign(lon[:-1]) != np.sign(lon[1:]))[0] + 1
-        # sign_flip_indexes = np.where(np.diff(np.sign(lon)) != 0)[0] + 1
+    # the trajectories go all the way around the globe --> show the whole globe
+    if np.max(max_lons) - np.min(min_lons) >= 360:
+        return 0, [-180, 180]
 
-        relevant_flip_indexes = []  # here, only flip indexes which correspond to dateline crossings, not 0°-line crossings
-
-        # 3) check, which sign changes refer to east-west flip @ 0° and @ ±180°. the relevant_flip_indexes are the ones, that
-        # refer to crossing of ±180°, NOT the 0°-lon line.
-        for i, flip_index in enumerate(sign_flip_indexes):
-            if not -20 < lon[flip_index] < 20:
-                relevant_flip_indexes.append(flip_index)
-
-        for flip_index_position, flip_index in enumerate(relevant_flip_indexes):
-            if verbose:
-                print(
-                    f"@ index {flip_index} the trajectory flips from: {lon[flip_index - 1]} to {lon[flip_index]} (flip_index_position: {flip_index_position})"
-                )
-
-            value_after_flip = lon[flip_index]
-
-            if value_after_flip > 0:  # the trajectory crossed from the west to the east over the dateline
-                # if there is only one crossing of the dateline, all values after the crossing need to be adjusted
-                if len(relevant_flip_indexes) == 1:
-                    lon[flip_index : len(lon)] -= 360
-                    break
-
-                # if there are several crossings of the dateline (i.e. back&forth), only the values between consecutive crossings need to be adjusted
-                # > if there are several crossings, and the loop has arrived at the last crossing, adapt the remaining values
-                # > else, fill the values until the next dateline crossing
-                elif flip_index_position % 2 == 0:
-                    if flip_index_position == (len(relevant_flip_indexes) - 1):
-                        lon[flip_index : len(lon)] -= 360
-                        break
-
-                    else:
-                        lon[flip_index : (relevant_flip_indexes[flip_index_position + 1])] -= 360
-
-            if value_after_flip < 0:  # the trajectory crossed from the east to the west over the dateline
-                # if there is only one crossing of the dateline, all values after the crossing need to be adjusted
-                if len(relevant_flip_indexes) == 1:
-                    lon[flip_index : len(lon)] += 360
-                    break
-
-                # if there are several crossings of the dateline (i.e. back&forth), only the values between consecutive crossings need to be adjusted
-                # > if there are several crossings, and the loop has arrived at the last crossing, adapt the remaining values
-                # > else, fill the values until the next dateline crossing
-                elif flip_index_position % 2 == 0:
-                    if flip_index_position == (len(relevant_flip_indexes) - 1):
-                        lon[flip_index : len(lon)] += 360
-                        break
-
-                    else:
-                        lon[flip_index : (relevant_flip_indexes[flip_index_position + 1])] += 360
-
-        # 4) append the maximum/minimum longitude to their respective list
-        min_lons.append(np.nanmin(lon))
-        max_lons.append(np.nanmax(lon))
-
-    # 5) compute central longitude
+    # compute central longitude
     central_longitude = round(mean([np.max(max_lons), np.min(min_lons)]))
 
-    # 6) compute longitude expansion:
+    # compute longitude expansion:
 
     # case: trajectory crosses the dateline from the west and ends in the east
     # europe is on the right side of the map --> thus, the right boundary should
     # be a lower eastern longitude value --> here, take the trajectories that did not
     # cross the dateline into consideration
-    if central_longitude < 0:
+    if central_longitude <= 0:
         for traj_index, _ in enumerate(traj_dict):
             if traj_index not in sign_flip_trajectories:
                 max_lons.append(np.max(traj_dict["traj_" + str(traj_index)]["lon"]))

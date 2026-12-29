@@ -1,6 +1,7 @@
 """Generate PDF w/ altitude figure and map plot."""
 
 # Standard library
+import logging
 from pathlib import Path
 from datetime import timedelta
 
@@ -21,7 +22,13 @@ from .plotting.plot_altitude import generate_altitude_plot
 from .plotting.plot_info_header import generate_info_header
 from .plotting.plot_map import generate_map_plot
 
+logger = logging.getLogger(__name__)
+
 plt.rc("axes", labelsize=8)  # change the font size of the axis labels
+
+
+class IncompletePlotsError(RuntimeError):
+    """Raised after all start points were processed, if some of them could not be plotted."""
 
 
 def create_plot_dict(altitude_levels: int) -> dict:
@@ -438,7 +445,7 @@ def get_map_settings(lon, lat, case, number_of_times):
         # 0) check if dateline gets crossed;
         # if the dateline does not get crossed -->  longitude expansion = left & right boundary of trajectories
         cross_dateline, longitude_expansion = _check_dateline_crossing(
-            lon=lon, time_steps_per_trajectory=number_of_times
+            lon=lon, lat=lat, time_steps_per_trajectory=number_of_times
         )
 
         # 1) split lon/lat lists into separate trajectories.
@@ -478,6 +485,39 @@ def get_map_settings(lon, lat, case, number_of_times):
         return central_longitude, projection, dynamic_domain, cross_dateline
 
 
+def plot_start_point(lon, lat, case, number_of_times, **plot_args) -> bool:
+    """Derive the map settings for one start point and create its plots.
+
+    Errors are logged, not raised, so that one failing start point does not prevent the plots of the others.
+
+    Args:
+        lon (pandas series): longitude values of all trajectories of this start point
+        lat (pandas series): latitude values of all trajectories of this start point
+        case (str): COSMO/HRES
+        number_of_times (int): #lines that make up one trajectory
+        plot_args: remaining arguments of assemble_pdf
+
+    Returns:
+        True if the plots were created, False if an error occurred
+
+    """
+    try:
+        _, projection, trajectory_expansion, cross_dateline = get_map_settings(
+            lon=lon, lat=lat, case=case, number_of_times=number_of_times
+        )
+        assemble_pdf(
+            projection=projection,
+            trajectory_expansion=trajectory_expansion,
+            cross_dateline=cross_dateline,
+            **plot_args,
+        )
+    except Exception:  # pylint: disable=broad-except
+        logger.exception("Plotting failed for %s", plot_args["plot_dict"]["altitude_1"]["origin"])
+        plt.close("all")
+        return False
+    return True
+
+
 def generate_pdf(
     trajectory_dict,
     plot_info_dict,
@@ -498,8 +538,12 @@ def generate_pdf(
         domains:                list                List of domains, for which PDFs need to be created.
         output_types:           tuple               Tuple containing the file types of the output files. (pdf and/or png)
 
+    Raises:
+        IncompletePlotsError: if plotting failed for some start points; the plots of all others are created nevertheless
+
     """
     print("--- Assembling Ouput")
+    failed_start_points: list[str] = []
     # iterate through the trajectory dictionary containing the trajectory data
     for key in trajectory_dict:
         trajectory_df = trajectory_dict[key]  # extract df for given key
@@ -621,20 +665,13 @@ def generate_pdf(
                     alt_index += 1
 
                 if alt_index > altitude_levels:
-                    (
-                        _,
-                        projection,
-                        trajectory_expansion,
-                        cross_dateline,
-                    ) = get_map_settings(
+                    alt_index = 1
+
+                    succeeded = plot_start_point(
                         lon=trajectory_longitude_expansion,
                         lat=trajectory_latitude_expansion,
                         case=model,
                         number_of_times=number_of_times,
-                    )
-                    alt_index = 1
-
-                    assemble_pdf(
                         plot_info_dict=plot_info_dict,
                         x=time_axis,
                         plot_dict=plot_dict,
@@ -646,10 +683,9 @@ def generate_pdf(
                         max_start_altitude=max_start_altitude,
                         domains=domains,
                         output_types=output_types,
-                        projection=projection,
-                        trajectory_expansion=trajectory_expansion,
-                        cross_dateline=cross_dateline,
                     )
+                    if not succeeded:
+                        failed_start_points.append(f"{plot_dict['altitude_1']['origin']} ({key})")
 
                     # ~~~~~~~~~~~~~~~~~ check if #altitude_levels is variable within one traj-file ~~~~~~~~~~~ #
                     # > if it is variable, a new plot_dict needs to be initialised with the corresponding numer of
@@ -743,20 +779,13 @@ def generate_pdf(
                 row_index += 1
                 alt_index += 1
                 if alt_index > altitude_levels:
-                    (
-                        _,
-                        projection,
-                        trajectory_expansion,
-                        cross_dateline,
-                    ) = get_map_settings(
+                    alt_index = 1
+
+                    succeeded = plot_start_point(
                         lon=trajectory_longitude_expansion,
                         lat=trajectory_latitude_expansion,
                         case=model,
                         number_of_times=number_of_times,
-                    )
-                    alt_index = 1
-
-                    assemble_pdf(
                         plot_info_dict=plot_info_dict,
                         x=time_axis,
                         plot_dict=plot_dict,
@@ -768,12 +797,14 @@ def generate_pdf(
                         max_start_altitude=max_start_altitude,
                         domains=domains,
                         output_types=output_types,
-                        projection=projection,
-                        trajectory_expansion=trajectory_expansion,
-                        cross_dateline=cross_dateline,
                     )
+                    if not succeeded:
+                        failed_start_points.append(f"{plot_dict['altitude_1']['origin']} ({key})")
                     # reset the traj_expansion pandas series before next iteration
                     trajectory_longitude_expansion, trajectory_latitude_expansion = (
                         pd.Series(dtype=float),
                         pd.Series(dtype=float),
                     )
+
+    if failed_start_points:
+        raise IncompletePlotsError(f"Plotting failed for: {', '.join(failed_start_points)}")
