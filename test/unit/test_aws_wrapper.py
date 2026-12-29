@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 from click.testing import CliRunner
 
+from pytrajplot.generate_pdf import IncompletePlotsError
 from pytrajplot.main import cli, __version__
 
 
@@ -66,6 +67,20 @@ class TestS3ModeCli:
         assert result.exit_code == 0
         mock_download.assert_called_once()
         mock_run_pytrajplot.assert_called_once()
+        mock_upload.assert_called_once()
+
+    @patch("pytrajplot.main.upload_dir_to_s3")
+    @patch("pytrajplot.main.download_s3_prefix")
+    @patch("pytrajplot.main._run_pytrajplot", side_effect=IncompletePlotsError("Plotting failed for: Basel"))
+    @patch("pytrajplot.main.boto3.client")
+    def test_incomplete_plots_are_uploaded_before_failing(
+        self, mock_boto3, mock_run_pytrajplot, mock_download, mock_upload
+    ):
+        mock_boto3.return_value = MagicMock()
+
+        result = self.call(S3_ARGS)
+
+        assert result.exit_code != 0
         mock_upload.assert_called_once()
 
     @patch("pytrajplot.main.upload_dir_to_s3")
